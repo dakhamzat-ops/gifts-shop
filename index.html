@@ -35,7 +35,7 @@ window.SHOP = {
   var COLORS = ["red", "pink", "white", "yellow"], LENS = [40, 50, 60, 70, 80], PAPERS = ["kraft", "white", "pink", "black"];
   var CN = { red: "красные", pink: "розовые", white: "белые", yellow: "жёлтые" };
   var PN = { kraft: "крафт", white: "белая", pink: "розовая", black: "чёрная" };
-  var STATUS = { "new": "Новый", confirmed: "Подтверждён", ready: "Готов", done: "Выдан", cancelled: "Отменён" };
+  var STATUS = { "new": "Новый", invoiced: "Счёт выставлен", paid: "Оплачен", ready: "Готов", done: "Выдан", cancelled: "Отменён" };
   var DEF_PRICE = { 40: 450, 50: 550, 60: 650, 70: 750, 80: 850 };
 
   function label(key) {
@@ -50,6 +50,11 @@ window.SHOP = {
     return "+" + d;
   }
   function fail(msg) { throw new Error(msg); }
+  function checkContacts(o) {
+    var ph = normPhone(o.phone); if (!ph) fail("Укажите номер телефона, например +7 700 123 45 67.");
+    var em = String(o.email || "").trim(); if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) fail("Укажите почту, например name@mail.ru.");
+    return { phone: ph, email: em };
+  }
   function mapErr(e) {
     var m = (e && e.message) || String(e);
     if (m.indexOf("not_enough:") === 0) return new Error("Не хватает на складе: " + label(m.slice(11)) + ". Обновите состав букета.");
@@ -57,10 +62,12 @@ window.SHOP = {
       auth_required: "Войдите, чтобы оформить заказ.", name_required: "Укажите имя.", address_required: "Укажите адрес доставки.",
       empty_order: "В заказе нет роз.", too_many: "В одном заказе не больше 1001 розы.", forbidden: "Нет прав на это действие.",
       bad_item: "Некорректный состав заказа.", bad_delivery: "Некорректный способ получения.", no_item: "Такой позиции нет на складе.",
-      no_order: "Заказ не найден.", cancelled: "Заказ уже отменён.", zero: "Количество не может быть нулём."
+      no_order: "Заказ не найден.", cancelled: "Заказ уже отменён.", zero: "Количество не может быть нулём.",
+      bad_phone: "Укажите номер телефона, например +7 700 123 45 67.", bad_email: "Укажите почту, например name@mail.ru."
     };
     for (var k in t) if (m.indexOf(k) === 0) return new Error(t[k]);
     if (/violates check constraint/.test(m)) return new Error("Нельзя списать больше, чем есть на складе.");
+    if (/anonymous/i.test(m)) return new Error("Оформление заказа сейчас недоступно. Напишите нам, оформим вручную.");
     if (/Invalid login credentials/i.test(m)) return new Error("Неверная почта или пароль.");
     if (/expired|invalid/i.test(m) && /token|otp|code/i.test(m)) return new Error("Неверный или просроченный код.");
     if (/rate limit|seconds/i.test(m)) return new Error("Слишком часто. Подождите минуту и попробуйте снова.");
@@ -105,7 +112,7 @@ window.SHOP = {
     logout: function () { dsetSession(null); },
     saveName: function (name) { var s = dsession(); if (!s) return; var d = dload(); d.names[s.phone] = name; dsave(d); },
     createOrder: function (o) {
-      var s = dsession(); if (!s) fail("Войдите, чтобы оформить заказ.");
+      var s = dsession() || { id: "guest", phone: "" }, c = checkContacts(o);
       var d = dload(), items = o.items || [], n = 0, total = 0, lines = [], i;
       if (!items.length) fail("В заказе нет роз.");
       if (!String(o.name || "").trim()) fail("Укажите имя.");
@@ -131,8 +138,7 @@ window.SHOP = {
       d.items[o.paper].qty -= 1;
       d.log.unshift({ id: uuid(), created_at: now, item_key: o.paper, delta: -1, reason: "order", order_id: id, note: "" });
       total += paperCost(n, d.settings);
-      d.orders.unshift({ id: id, user_id: s.id, customer_name: String(o.name).trim(), phone: o.phone || s.phone || "", delivery: o.delivery, address: o.address || "", comment: o.comment || "", items: lines, paper: o.paper, ribbon: o.ribbon || "", design: o.design || null, total: total, status: "new", created_at: now });
-      d.names[s.phone] = d.names[s.phone] || String(o.name).trim();
+      d.orders.unshift({ id: id, user_id: s.id, customer_name: String(o.name).trim(), phone: c.phone, email: c.email, delivery: o.delivery, address: o.address || "", comment: o.comment || "", items: lines, paper: o.paper, ribbon: o.ribbon || "", design: o.design || null, total: total, status: "new", created_at: now });
       dsave(d); return { id: id, total: total };
     },
     myOrders: function () { var s = dsession(); if (!s) return []; return dload().orders.filter(function (o) { return o.user_id === s.id; }); },
@@ -140,7 +146,7 @@ window.SHOP = {
     setStatus: function (id, st) {
       needAdminDemo(); var d = dload(), o = d.orders.filter(function (x) { return x.id === id; })[0];
       if (!o) fail("Заказ не найден."); if (o.status === "cancelled") fail("Заказ уже отменён.");
-      if (["new", "confirmed", "ready", "done"].indexOf(st) < 0) fail("Некорректный статус."); o.status = st; dsave(d);
+      if (["new", "invoiced", "paid", "ready", "done"].indexOf(st) < 0) fail("Некорректный статус."); o.status = st; dsave(d);
     },
     cancelOrder: function (id) {
       var s = needAdminDemo(), d = dload(), o = d.orders.filter(function (x) { return x.id === id; })[0];
@@ -188,7 +194,13 @@ window.SHOP = {
     logout: function () { return sb.auth.signOut(); },
     saveName: function (name) { return sb.rpc("set_my_name", { p_name: name }).then(chk); },
     createOrder: function (o) {
-      return sb.rpc("create_order", { p_items: o.items, p_paper: o.paper, p_ribbon: o.ribbon || "", p_name: o.name, p_phone: o.phone || "", p_delivery: o.delivery, p_address: o.address || "", p_comment: o.comment || "", p_design: o.design || null }).then(chk);
+      var c = checkContacts(o);
+      return sb.auth.getSession().then(function (r) {
+        if (r.data && r.data.session) return;
+        return sb.auth.signInAnonymously().then(chk);
+      }).then(function () {
+        return sb.rpc("create_order", { p_items: o.items, p_paper: o.paper, p_ribbon: o.ribbon || "", p_name: o.name, p_phone: c.phone, p_email: c.email, p_delivery: o.delivery, p_address: o.address || "", p_comment: o.comment || "", p_design: o.design || null }).then(chk);
+      });
     },
     myOrders: function () {
       return sb.auth.getSession().then(function (r) {
@@ -275,12 +287,11 @@ input{width:100%;padding:12px;border-radius:10px;border:1.5px solid var(--bd);ba
 .ord{border:1.5px solid var(--bd);border-radius:12px;padding:10px 12px;margin:8px 0}
 .ord b{font-weight:800}.st{font-size:13px;font-weight:600;color:var(--ac)}
 .hdr{display:flex;gap:14px;align-items:center}
-#accp input,#form3 input,#auth3 input{margin-top:8px}
+#form3 input{margin-top:8px}
 </style>
 </head>
 <body>
-<header><h1 id="hn">Цветочный магазин</h1><div class="hdr"><button class="link" id="acc">Войти</button></div></header>
-<div id="accp"></div>
+<header><h1 id="hn">Цветочный магазин</h1><div class="hdr"></div></header>
 <canvas id="cv" aria-label="Букет в 3D, проведите пальцем, чтобы повернуть"></canvas>
 <p class="mut" style="text-align:center;margin:4px 18px 0">Проведите по букету: вбок поворачивает, вверх и вниз наклоняет</p>
 <main>
@@ -311,12 +322,14 @@ input{width:100%;padding:12px;border-radius:10px;border:1.5px solid var(--bd);ba
 <section id="s3" hidden>
 <h2>Состав</h2><ul id="ls3"></ul>
 <div class="total"><span>Итого</span><span id="sum"></span></div>
-<div id="auth3"><p class="mut">Чтобы оформить заказ, войдите по номеру WhatsApp: мы пришлём код.</p><button class="big" id="lg">Войти по номеру WhatsApp</button></div>
-<div id="form3" hidden>
+<div id="form3">
 <input id="nm" placeholder="Ваше имя" autocomplete="name">
+<input id="ph" type="tel" inputmode="tel" placeholder="Телефон, например +7 700 123 45 67" autocomplete="tel">
+<input id="em" type="email" inputmode="email" placeholder="Почта" autocomplete="email">
 <div class="chips" id="dl" style="margin:10px 0"></div>
 <input id="ad" placeholder="Адрес доставки" hidden>
 <input id="cm" placeholder="Комментарий к заказу (необязательно)" style="margin-top:10px">
+<p class="mut" style="margin:12px 0 0">Оплата через Kaspi: после оформления мы выставим вам счёт на указанный номер телефона. Номер должен быть привязан к Kaspi.</p>
 <button class="big" id="ord">Оформить заказ</button>
 <p class="msg" id="m3"></p>
 </div>
@@ -575,76 +588,42 @@ document.addEventListener("click",e=>{
 $("qn").addEventListener("change",e=>{setCount(key(),parseInt(e.target.value));$("qn").value=bq[key()]||0});
 
 function s3UI(){
- const logged=!!user;
- $("auth3").hidden=logged||!!doneInfo;$("form3").hidden=!logged||!!doneInfo;$("done3").hidden=!doneInfo;
- if(user&&!$("nm").value&&user.name)$("nm").value=user.name;
+ $("form3").hidden=!!doneInfo;$("done3").hidden=!doneInfo;
  $("ad").hidden=delivery!=="delivery";
  $("dl").innerHTML=[["pickup","Самовывоз"],["delivery","Доставка"]].map(([v,t])=>`<button class="chip${v===delivery?" on":""}" data-v="${v}">${t}</button>`).join("");
  if(doneInfo){
   const wa=window.SHOP&&SHOP.whatsapp?`<p><a class="link" href="https://wa.me/${esc(SHOP.whatsapp)}?text=${encodeURIComponent(doneInfo.text)}">Написать нам в WhatsApp</a></p>`:"";
-  $("done3").innerHTML=`<h2>Заказ принят</h2><p>Номер заказа: <b>${esc(doneInfo.num)}</b>. Сумма: ${doneInfo.total} ${CUR}. Мы свяжемся с вами по номеру ${esc(fmtPhone(user&&user.phone))}.</p>${wa}<button class="big" data-new="1">Собрать ещё один букет</button>`}
-}
-function accUI(){
- $("acc").textContent=user?"Кабинет":"Войти";
- let h="";
- if(!user){
-  h=`<h2 style="margin-top:0">Вход по WhatsApp</h2>`+(API.mode==="demo"?`<p class="mut">Демо-режим: код всегда ${esc((window.SHOP&&SHOP.demoCode)||"123456")}.</p>`:`<p class="mut">Мы пришлём шестизначный код в WhatsApp.</p>`)+
-  `<input id="ph" type="tel" inputmode="tel" placeholder="Номер WhatsApp, например +7 700 123 45 67" autocomplete="tel"><button class="big" id="sc">Получить код в WhatsApp</button><div id="cw" hidden><input id="cd" inputmode="numeric" maxlength="8" placeholder="Код из WhatsApp" autocomplete="one-time-code"><button class="big" id="vc">Войти</button></div><p class="msg" id="ma"></p>`;
- }else{
-  h=`<h2 style="margin-top:0">${esc(user.name||"Ваш кабинет")}</h2><p class="mut">${esc(fmtPhone(user.phone||""))}</p>${user.role==="admin"?`<p><a class="link" href="admin.html">Открыть админку</a></p>`:""}<button class="link" id="lo">Выйти</button><h2>Мои заказы</h2><div id="mo" class="mut">Загрузка…</div>`;
- }
- $("accp").innerHTML=h;
- if(user)loadOrders();
-}
-async function loadOrders(){
- try{
-  const list=await API.myOrders(),el=$("mo");if(!el)return;
-  el.className="";
-  el.innerHTML=list.length?list.map(o=>`<div class="ord"><b>№${esc(API.shortId(o.id))}</b> · ${new Date(o.created_at).toLocaleDateString("ru-RU")} · ${o.total} ${CUR}<br><span class="st">${API.STATUS[o.status]||o.status}</span><br><span class="mut">${o.items.map(i=>esc(nameOf(i.key))+" × "+i.qty).join("; ")}</span></div>`).join(""):`<span class="mut">Заказов пока нет.</span>`;
- }catch(e){const el=$("mo");if(el)el.textContent=e.message}
+  $("done3").innerHTML=`<h2>Заказ принят</h2><p>Номер заказа: <b>${esc(doneInfo.num)}</b>. Сумма: <b>${doneInfo.total} ${CUR}</b>.</p><p>Мы выставим счёт на Kaspi на номер <b>${esc(doneInfo.phone)}</b>. Откройте Kaspi.kz и оплатите счёт, после этого мы начнём собирать букет. Если счёта долго нет, напишите нам.</p>${wa}<button class="big" data-new="1">Собрать ещё один букет</button>`}
 }
 async function refresh(){
  try{
-  const [it,st,u]=await Promise.all([API.getItems(),API.getSettings(),API.user()]);
+  const [it,st]=await Promise.all([API.getItems(),API.getSettings()]);
   const s=zeroStock(),p={};for(const x of it){s[x.key]=x.qty;p[x.key]=+x.price}
-  stock=s;PRICES=p;SET=Object.assign(SET,st);user=u;
+  stock=s;PRICES=p;SET=Object.assign(SET,st);
   for(const k of Object.keys(bq)){if(bq[k]>stock[k])bq[k]=stock[k];if(!bq[k])delete bq[k]}
  }catch(e){$("m1").textContent="Не удалось загрузить склад: "+e.message}
- accUI();ui();
+ ui();
 }
-async function sendCode(){
- const m=$("ma"),ph=API.normPhone($("ph").value);
- if(!ph){m.textContent="Введите номер в международном формате, например +7 700 123 45 67.";return}
- $("sc").disabled=true;m.textContent="Отправляем код…";
- try{await API.sendCode(ph);phoneNow=ph;$("cw").hidden=false;m.textContent="Код отправлен в WhatsApp на "+ph+".";$("cd").focus()}catch(e){m.textContent=e.message}
- $("sc").disabled=false}
-async function verifyCode(){
- const m=$("ma");$("vc").disabled=true;
- try{await API.verifyCode(phoneNow,$("cd").value);await refresh();$("accp").classList.remove("open")}catch(e){const mm=$("ma");if(mm)mm.textContent=e.message;const b=$("vc");if(b)b.disabled=false}}
-document.addEventListener("click",async e=>{
+document.addEventListener("click",e=>{
  const t=e.target.closest("button");if(!t)return;
- if(t.id==="acc")$("accp").classList.toggle("open");
- else if(t.id==="lg"){$("accp").classList.add("open");window.scrollTo({top:0,behavior:"smooth"})}
- else if(t.id==="sc")sendCode();
- else if(t.id==="vc")verifyCode();
- else if(t.id==="lo"){await API.logout();doneInfo=null;$("accp").classList.remove("open");await refresh()}
- else if(t.dataset.new){doneInfo=null;step=1;ui()}
+ if(t.dataset.new){doneInfo=null;step=1;ui()}
 });
 $("ord").onclick=async()=>{
  const m=$("m3"),name=$("nm").value.trim();
- if(!user){m.textContent="Сначала войдите по номеру WhatsApp.";return}
  if(!total()){m.textContent="Добавьте розы в букет.";return}
  if(!name){m.textContent="Укажите ваше имя.";return}
+ const phone=API.normPhone($("ph").value),email=$("em").value.trim();
+ if(!phone){m.textContent="Укажите телефон, например +7 700 123 45 67.";return}
+ if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){m.textContent="Укажите почту, например name@mail.ru.";return}
  if(delivery==="delivery"&&!$("ad").value.trim()){m.textContent="Укажите адрес доставки.";return}
  $("ord").disabled=true;m.textContent="Оформляем заказ…";
  const lines=Object.keys(bq).map(k=>`${nameOf(k)} × ${bq[k]}`);
  const extra=`Бумага: ${PAPER[paper][0].toLowerCase()}, лента: ${RIB[rib][0].toLowerCase()}`;
  try{
-  const r=await API.createOrder({items:Object.keys(bq).map(k=>({key:k,qty:bq[k]})),paper:"p:"+paper,ribbon:rib,name,phone:fmtPhone(user.phone),delivery,address:$("ad").value.trim(),comment:$("cm").value.trim(),design:{mode,seed,paper,ribbon:rib,man:mode==="manual"?man:null}});
+  const r=await API.createOrder({items:Object.keys(bq).map(k=>({key:k,qty:bq[k]})),paper:"p:"+paper,ribbon:rib,name,phone,email,delivery,address:$("ad").value.trim(),comment:$("cm").value.trim(),design:{mode,seed,paper,ribbon:rib,man:mode==="manual"?man:null}});
   const num=API.shortId(r.id);
-  doneInfo={num,total:r.total,text:`Здравствуйте! Заказ №${num}:\n${lines.join("\n")}\n${extra}\nИтого: ${r.total} ${CUR}`};
+  doneInfo={num,total:r.total,phone,text:`Здравствуйте! Заказ №${num}:\n${lines.join("\n")}\n${extra}\nИтого: ${r.total} ${CUR}`};
   bq={};m.textContent="";
-  try{API.saveName(name)}catch(e){}
  }catch(e){m.textContent=e.message}
  $("ord").disabled=false;
  await refresh();
