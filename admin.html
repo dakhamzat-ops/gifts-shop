@@ -6,8 +6,228 @@
 <title>Админка магазина</title>
 <meta name="claude:search" content="Админ-панель цветочного магазина: остатки склада по цвету и длине роз, приход и списание, история движений, цены, заказы со статусами и отменой, импорт поставки из списка. Вход по почте и паролю.">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="config.js"></script>
-<script src="api.js"></script>
+<script>
+// Настройки магазина. Этот файл публичный: сюда кладут только публичные значения.
+window.SHOP = {
+  name: "Подарки и Ко",
+  currency: "₸",
+  // Пока supabaseUrl и supabaseKey пустые, сайт работает в демо-режиме:
+  // склад, заказы и вход хранятся в браузере, а код из WhatsApp всегда demoCode.
+  supabaseUrl: "https://grzdjgmzcsaiyodmeurf.supabase.co",   // например https://abcdxyz.supabase.co
+  supabaseKey: "sb_publishable_GhU-SpexReP-V2pGzpj5xA_iAVhQsIw",   // публичный anon key из Supabase: Project Settings, API
+  whatsapp: "",      // номер магазина для заказов, цифры без плюса: 77001234567
+  demoCode: "123456"
+};
+
+</script>
+<script>
+/* Слой данных. Один интерфейс для двух режимов:
+   live: Supabase (supabaseUrl и supabaseKey заданы в config.js)
+   demo: всё хранится в браузере, чтобы сайт можно было попробовать без сервера. */
+(function () {
+  "use strict";
+  var C = window.SHOP || {};
+  var live = !!(C.supabaseUrl && C.supabaseKey && window.supabase && window.supabase.createClient);
+  var sb = live ? window.supabase.createClient(C.supabaseUrl, C.supabaseKey) : null;
+
+  var COLORS = ["red", "pink", "white", "yellow"], LENS = [40, 50, 60, 70, 80], PAPERS = ["kraft", "white", "pink", "black"];
+  var CN = { red: "красные", pink: "розовые", white: "белые", yellow: "жёлтые" };
+  var PN = { kraft: "крафт", white: "белая", pink: "розовая", black: "чёрная" };
+  var STATUS = { "new": "Новый", confirmed: "Подтверждён", ready: "Готов", done: "Выдан", cancelled: "Отменён" };
+  var DEF_PRICE = { 40: 450, 50: 550, 60: 650, 70: 750, 80: 850 };
+
+  function label(key) {
+    var p = String(key).split(":");
+    return p[0] === "r" ? "Розы " + (CN[p[1]] || p[1]) + ", " + p[2] + " см" : "Бумага " + (PN[p[1]] || p[1]);
+  }
+  function normPhone(v) {
+    var d = String(v || "").replace(/\D/g, "");
+    if (d.length === 11 && d[0] === "8") d = "7" + d.slice(1);
+    if (d.length === 10) d = "7" + d;
+    if (d.length < 11 || d.length > 15) return null;
+    return "+" + d;
+  }
+  function fail(msg) { throw new Error(msg); }
+  function mapErr(e) {
+    var m = (e && e.message) || String(e);
+    if (m.indexOf("not_enough:") === 0) return new Error("Не хватает на складе: " + label(m.slice(11)) + ". Обновите состав букета.");
+    var t = {
+      auth_required: "Войдите, чтобы оформить заказ.", name_required: "Укажите имя.", address_required: "Укажите адрес доставки.",
+      empty_order: "В заказе нет роз.", too_many: "В одном заказе не больше 1001 розы.", forbidden: "Нет прав на это действие.",
+      bad_item: "Некорректный состав заказа.", bad_delivery: "Некорректный способ получения.", no_item: "Такой позиции нет на складе.",
+      no_order: "Заказ не найден.", cancelled: "Заказ уже отменён.", zero: "Количество не может быть нулём."
+    };
+    for (var k in t) if (m.indexOf(k) === 0) return new Error(t[k]);
+    if (/violates check constraint/.test(m)) return new Error("Нельзя списать больше, чем есть на складе.");
+    if (/Invalid login credentials/i.test(m)) return new Error("Неверная почта или пароль.");
+    if (/expired|invalid/i.test(m) && /token|otp|code/i.test(m)) return new Error("Неверный или просроченный код.");
+    if (/rate limit|seconds/i.test(m)) return new Error("Слишком часто. Подождите минуту и попробуйте снова.");
+    return new Error(m);
+  }
+  function paperCost(n, s) { return (+s.paper_base || 0) + Math.ceil(n / 25) * (+s.paper_step || 0); }
+  function rowOf(key, qty, price) {
+    var p = key.split(":");
+    return { key: key, kind: p[0] === "r" ? "rose" : "paper", color: p[1], length: p[0] === "r" ? +p[2] : null, qty: qty, price: price };
+  }
+  function shortId(id) { return String(id).replace(/-/g, "").slice(0, 6).toUpperCase(); }
+
+  /* ---------------- демо-режим ---------------- */
+  var DK = "florist-demo-v1", SK = "florist-demo-session";
+  function seed() {
+    var items = {}, i, j;
+    for (i = 0; i < COLORS.length; i++) for (j = 0; j < LENS.length; j++) items["r:" + COLORS[i] + ":" + LENS[j]] = { qty: 300, price: DEF_PRICE[LENS[j]] };
+    for (i = 0; i < PAPERS.length; i++) items["p:" + PAPERS[i]] = { qty: 50, price: 0 };
+    return { items: items, settings: { paper_base: 1500, paper_step: 500 }, orders: [], log: [], names: {} };
+  }
+  function dload() {
+    try { var d = JSON.parse(localStorage.getItem(DK)); if (d && d.items) return d; } catch (e) {}
+    var s = seed(); dsave(s); return s;
+  }
+  function dsave(d) { try { localStorage.setItem(DK, JSON.stringify(d)); } catch (e) {} }
+  function dsession() { try { return JSON.parse(localStorage.getItem(SK)); } catch (e) { return null; } }
+  function dsetSession(s) { try { if (s) localStorage.setItem(SK, JSON.stringify(s)); else localStorage.removeItem(SK); } catch (e) {} }
+  var pendingPhone = null;
+  function uuid() { return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 3 | 8)).toString(16); }); }
+  function needAdminDemo() { var s = dsession(); if (!s || s.role !== "admin") fail("Нет прав на это действие."); return s; }
+
+  var demo = {
+    getItems: function () { var d = dload(); return Object.keys(d.items).sort().map(function (k) { return rowOf(k, d.items[k].qty, d.items[k].price); }); },
+    getSettings: function () { return Object.assign({}, dload().settings); },
+    user: function () { var s = dsession(); if (!s) return null; var d = dload(); return { id: s.id, phone: s.phone || null, email: s.email || null, role: s.role, name: s.role === "admin" ? "Администратор" : (d.names[s.phone] || "") }; },
+    sendCode: function (phone) { var p = normPhone(phone); if (!p) fail("Введите номер в международном формате."); pendingPhone = p; return { demo: true }; },
+    verifyCode: function (phone, code) {
+      var p = normPhone(phone); if (!p || String(code).trim() !== String(C.demoCode || "123456")) fail("Неверный или просроченный код.");
+      dsetSession({ id: "demo-" + p, phone: p, role: "customer" });
+    },
+    adminLogin: function (email, pass) { if (!email || pass !== "admin") fail("Неверная почта или пароль. В демо-режиме пароль: admin."); dsetSession({ id: "demo-admin", email: email, role: "admin" }); },
+    logout: function () { dsetSession(null); },
+    saveName: function (name) { var s = dsession(); if (!s) return; var d = dload(); d.names[s.phone] = name; dsave(d); },
+    createOrder: function (o) {
+      var s = dsession(); if (!s) fail("Войдите, чтобы оформить заказ.");
+      var d = dload(), items = o.items || [], n = 0, total = 0, lines = [], i;
+      if (!items.length) fail("В заказе нет роз.");
+      if (!String(o.name || "").trim()) fail("Укажите имя.");
+      if (o.delivery !== "pickup" && o.delivery !== "delivery") fail("Некорректный способ получения.");
+      if (o.delivery === "delivery" && !String(o.address || "").trim()) fail("Укажите адрес доставки.");
+      var need = {};
+      for (i = 0; i < items.length; i++) {
+        var it = items[i], q = parseInt(it.qty, 10);
+        if (!it.key || it.key.indexOf("r:") !== 0 || !(q > 0)) fail("Некорректный состав заказа.");
+        need[it.key] = (need[it.key] || 0) + q; n += q;
+      }
+      if (n > 1001) fail("В одном заказе не больше 1001 розы.");
+      for (var k in need) {
+        if (!d.items[k] || d.items[k].qty < need[k]) throw new Error("Не хватает на складе: " + label(k) + ". Обновите состав букета.");
+      }
+      if (!d.items[o.paper] || o.paper.indexOf("p:") !== 0 || d.items[o.paper].qty < 1) throw new Error("Не хватает на складе: " + label(o.paper || "p:?") + ". Обновите состав букета.");
+      var id = uuid(), now = new Date().toISOString();
+      for (var key in need) {
+        d.items[key].qty -= need[key]; total += d.items[key].price * need[key];
+        lines.push({ key: key, qty: need[key], price: d.items[key].price });
+        d.log.unshift({ id: uuid(), created_at: now, item_key: key, delta: -need[key], reason: "order", order_id: id, note: "" });
+      }
+      d.items[o.paper].qty -= 1;
+      d.log.unshift({ id: uuid(), created_at: now, item_key: o.paper, delta: -1, reason: "order", order_id: id, note: "" });
+      total += paperCost(n, d.settings);
+      d.orders.unshift({ id: id, user_id: s.id, customer_name: String(o.name).trim(), phone: o.phone || s.phone || "", delivery: o.delivery, address: o.address || "", comment: o.comment || "", items: lines, paper: o.paper, ribbon: o.ribbon || "", design: o.design || null, total: total, status: "new", created_at: now });
+      d.names[s.phone] = d.names[s.phone] || String(o.name).trim();
+      dsave(d); return { id: id, total: total };
+    },
+    myOrders: function () { var s = dsession(); if (!s) return []; return dload().orders.filter(function (o) { return o.user_id === s.id; }); },
+    allOrders: function () { needAdminDemo(); return dload().orders; },
+    setStatus: function (id, st) {
+      needAdminDemo(); var d = dload(), o = d.orders.filter(function (x) { return x.id === id; })[0];
+      if (!o) fail("Заказ не найден."); if (o.status === "cancelled") fail("Заказ уже отменён.");
+      if (["new", "confirmed", "ready", "done"].indexOf(st) < 0) fail("Некорректный статус."); o.status = st; dsave(d);
+    },
+    cancelOrder: function (id) {
+      var s = needAdminDemo(), d = dload(), o = d.orders.filter(function (x) { return x.id === id; })[0];
+      if (!o) fail("Заказ не найден."); if (o.status === "cancelled") return;
+      var now = new Date().toISOString(), back = o.items.concat([{ key: o.paper, qty: 1 }]);
+      back.forEach(function (l) { if (d.items[l.key]) { d.items[l.key].qty += l.qty; d.log.unshift({ id: uuid(), created_at: now, item_key: l.key, delta: l.qty, reason: "cancel", order_id: id, note: "" }); } });
+      o.status = "cancelled"; dsave(d);
+    },
+    receive: function (key, qty, note) {
+      needAdminDemo(); qty = parseInt(qty, 10); if (!qty) fail("Количество не может быть нулём.");
+      var d = dload(); if (!d.items[key]) fail("Такой позиции нет на складе.");
+      if (d.items[key].qty + qty < 0) fail("Нельзя списать больше, чем есть на складе.");
+      d.items[key].qty += qty;
+      d.log.unshift({ id: uuid(), created_at: new Date().toISOString(), item_key: key, delta: qty, reason: qty > 0 ? "receive" : "adjust", order_id: null, note: note || "" });
+      dsave(d); return d.items[key].qty;
+    },
+    setPrice: function (key, price) { needAdminDemo(); var d = dload(); if (!d.items[key]) fail("Такой позиции нет на складе."); d.items[key].price = Math.max(0, +price || 0); dsave(d); },
+    saveSettings: function (s) { needAdminDemo(); var d = dload(); d.settings = { paper_base: Math.max(0, +s.paper_base || 0), paper_step: Math.max(0, +s.paper_step || 0) }; dsave(d); },
+    log: function () { needAdminDemo(); return dload().log.slice(0, 200); }
+  };
+
+  /* ---------------- Supabase ---------------- */
+  function chk(r) { if (r && r.error) throw mapErr(r.error); return r.data; }
+  var real = {
+    getItems: function () { return sb.from("stock_items").select("*").order("key").then(chk); },
+    getSettings: function () { return sb.from("settings").select("*").then(chk).then(function (rows) { var s = {}; rows.forEach(function (r) { s[r.key] = +r.value; }); return s; }); },
+    user: function () {
+      return sb.auth.getSession().then(function (r) {
+        var ses = r.data && r.data.session; if (!ses) return null; var u = ses.user;
+        return sb.from("profiles").select("*").eq("id", u.id).maybeSingle().then(function (p) {
+          var pr = p.data || {};
+          return { id: u.id, phone: u.phone || pr.phone || null, email: u.email || null, role: pr.role || "customer", name: pr.name || "" };
+        });
+      });
+    },
+    sendCode: function (phone) {
+      var p = normPhone(phone); if (!p) fail("Введите номер в международном формате.");
+      return sb.auth.signInWithOtp({ phone: p, options: { channel: "whatsapp" } }).then(chk);
+    },
+    verifyCode: function (phone, code) {
+      var p = normPhone(phone); if (!p) fail("Введите номер в международном формате.");
+      return sb.auth.verifyOtp({ phone: p, token: String(code).trim(), type: "sms" }).then(chk);
+    },
+    adminLogin: function (email, pass) { return sb.auth.signInWithPassword({ email: email, password: pass }).then(chk); },
+    logout: function () { return sb.auth.signOut(); },
+    saveName: function (name) { return sb.rpc("set_my_name", { p_name: name }).then(chk); },
+    createOrder: function (o) {
+      return sb.rpc("create_order", { p_items: o.items, p_paper: o.paper, p_ribbon: o.ribbon || "", p_name: o.name, p_phone: o.phone || "", p_delivery: o.delivery, p_address: o.address || "", p_comment: o.comment || "", p_design: o.design || null }).then(chk);
+    },
+    myOrders: function () {
+      return sb.auth.getSession().then(function (r) {
+        var ses = r.data && r.data.session; if (!ses) return [];
+        return sb.from("orders").select("*").eq("user_id", ses.user.id).order("created_at", { ascending: false }).then(chk);
+      });
+    },
+    allOrders: function () { return sb.from("orders").select("*").order("created_at", { ascending: false }).limit(300).then(chk); },
+    setStatus: function (id, st) { return sb.rpc("set_order_status", { p_id: id, p_status: st }).then(chk); },
+    cancelOrder: function (id) { return sb.rpc("cancel_order", { p_id: id }).then(chk); },
+    receive: function (key, qty, note) { return sb.rpc("receive_stock", { p_key: key, p_qty: parseInt(qty, 10), p_note: note || "" }).then(chk); },
+    setPrice: function (key, price) { return sb.from("stock_items").update({ price: Math.max(0, +price || 0) }).eq("key", key).then(chk); },
+    saveSettings: function (s) {
+      return sb.from("settings").upsert([{ key: "paper_base", value: Math.max(0, +s.paper_base || 0) }, { key: "paper_step", value: Math.max(0, +s.paper_step || 0) }]).then(chk);
+    },
+    log: function () { return sb.from("stock_log").select("*").order("created_at", { ascending: false }).limit(200).then(chk); }
+  };
+
+  var impl = live ? real : demo;
+  function wrap(fn) { return function () { var a = arguments; return new Promise(function (res, rej) { try { Promise.resolve(fn.apply(null, a)).then(res, function (e) { rej(mapErr(e)); }); } catch (e) { rej(mapErr(e)); } }); }; }
+  var API = { mode: live ? "live" : "demo", COLORS: COLORS, LENS: LENS, PAPERS: PAPERS, STATUS: STATUS, label: label, normPhone: normPhone, paperCost: paperCost, shortId: shortId, colorName: CN, paperName: PN };
+  Object.keys(impl).forEach(function (k) { API[k] = wrap(impl[k]); });
+
+  /* Импорт поставки: строки «red,60,200» или «paper,kraft,50» (разделители запятая, точка с запятой, пробел, табуляция) */
+  API.importLines = function (text) {
+    var lines = String(text || "").split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean), ok = 0, errors = [], chain = Promise.resolve();
+    lines.forEach(function (ln, i) {
+      chain = chain.then(function () {
+        var p = ln.split(/[,;\t ]+/), key, qty;
+        if (p[0].toLowerCase() === "paper") { key = "p:" + (p[1] || "").toLowerCase(); qty = parseInt(p[2], 10); }
+        else { key = "r:" + (p[0] || "").toLowerCase() + ":" + parseInt(p[1], 10); qty = parseInt(p[2], 10); }
+        if (!qty) { errors.push("Строка " + (i + 1) + ": не понятно количество."); return; }
+        return API.receive(key, qty, "импорт поставки").then(function () { ok++; }, function (e) { errors.push("Строка " + (i + 1) + ": " + e.message); });
+      });
+    });
+    return chain.then(function () { return { ok: ok, errors: errors }; });
+  };
+  window.API = API;
+})();
+
+</script>
 <style>
 :root{--bg:#eef3ee;--fg:#16301f;--card:#fff;--mut:#5c7364;--ac:#c2185b;--acf:#fff;--bd:#d3e0d6;--bad:#b3261e;color-scheme:light dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 @media (prefers-color-scheme:dark){:root{--bg:#0f1a14;--fg:#e6f1e9;--card:#17261d;--mut:#92ab9a;--ac:#f06292;--acf:#0f1a14;--bd:#2a4033;--bad:#ff8a80}}
