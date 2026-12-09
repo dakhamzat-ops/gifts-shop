@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Админка магазина</title>
+<meta name="claude:search" content="Админ-панель цветочного магазина: остатки склада по цвету и длине роз, приход и списание, история движений, цены, заказы со статусами и отменой, импорт поставки из списка. Вход по почте и паролю.">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="config.js"></script>
+<script src="api.js"></script>
+<style>
+:root{--bg:#eef3ee;--fg:#16301f;--card:#fff;--mut:#5c7364;--ac:#c2185b;--acf:#fff;--bd:#d3e0d6;--bad:#b3261e;color-scheme:light dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1a14;--fg:#e6f1e9;--card:#17261d;--mut:#92ab9a;--ac:#f06292;--acf:#0f1a14;--bd:#2a4033;--bad:#ff8a80}}
+*,*:before,*:after{box-sizing:inherit}
+body{margin:0;background:var(--bg);color:var(--fg);font:400 16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;flex-wrap:wrap}
+h1{font-size:22px;margin:0;letter-spacing:-.02em}
+h2{font-size:15px;margin:22px 0 8px;color:var(--mut);font-weight:600}
+main{max-width:900px;margin:0 auto;padding:0 18px 48px}
+[hidden]{display:none!important}
+.mut{color:var(--mut);font-size:14px}
+a.link,button.link{background:none;border:none;color:var(--ac);font:600 15px system-ui,sans-serif;cursor:pointer;text-decoration:none;padding:0}
+input,select,textarea{width:100%;padding:10px 12px;border-radius:10px;border:1.5px solid var(--bd);background:var(--card);color:var(--fg);font:400 16px system-ui,sans-serif}
+textarea{min-height:90px}
+.btn{padding:11px 16px;border:none;border-radius:10px;background:var(--ac);color:var(--acf);font:700 15px system-ui,sans-serif;cursor:pointer}
+.btn.sec{background:none;border:1.5px solid var(--bd);color:var(--fg)}
+.btn.bad{background:var(--bad);color:#fff}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+nav{display:flex;gap:6px;margin:6px 0 4px;flex-wrap:wrap}
+nav button{padding:9px 14px;border:1.5px solid var(--bd);border-radius:20px;background:var(--card);color:var(--fg);font:600 15px system-ui,sans-serif;cursor:pointer}
+nav button.on{background:var(--ac);border-color:var(--ac);color:var(--acf)}
+.card{background:var(--card);border:1.5px solid var(--bd);border-radius:14px;padding:14px;margin:10px 0}
+.grid{display:grid;grid-template-columns:1fr;gap:8px}
+@media(min-width:620px){.grid.q{grid-template-columns:2fr 1fr 2fr auto auto}}
+.row{display:grid;grid-template-columns:1fr 70px 96px 110px auto;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid var(--bd)}
+.row.head{color:var(--mut);font-size:13px;border-bottom:1.5px solid var(--bd)}
+.row.p{grid-template-columns:1fr 70px 110px auto}
+@media(max-width:560px){.row,.row.p{grid-template-columns:1fr 54px 1fr auto}.row .pr{grid-column:1/-1}.row.head{display:none}}
+.qty{font-weight:800;font-size:18px;text-align:right}.low{color:var(--bad)}
+.badge{display:inline-block;padding:2px 10px;border-radius:12px;font-size:13px;font-weight:700;background:var(--bd)}
+.badge.new{background:var(--ac);color:var(--acf)}.badge.cancelled{background:var(--bad);color:#fff}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--bd)}th{color:var(--mut);font-weight:600}
+.pos{color:#1b7f3b;font-weight:700}.neg{color:var(--bad);font-weight:700}
+#toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:10px 18px;border-radius:12px;font-size:15px;max-width:90vw;z-index:9;opacity:0;pointer-events:none;transition:opacity .2s}
+#toast.on{opacity:1}
+:focus-visible{outline:3px solid var(--ac);outline-offset:2px}
+</style>
+</head>
+<body>
+<header>
+ <h1 id="hn">Админка</h1>
+ <div style="display:flex;gap:14px;align-items:center"><span class="mut" id="who"></span><button class="link" id="lo" hidden>Выйти</button><a class="link" href="index.html">Магазин</a></div>
+</header>
+<main id="app"></main>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>
+const $=id=>document.getElementById(id);
+const CUR=(window.SHOP&&SHOP.currency)||"₸";
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const LOW=20;
+let me=null,tab="stock",ofilter="all",armed=null;
+function toast(t){const e=$("toast");e.textContent=t;e.classList.add("on");clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove("on"),2600)}
+const fmtPhone=p=>p?(String(p).startsWith("+")?p:"+"+p):"";
+const dt=s=>new Date(s).toLocaleString("ru-RU",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+
+async function boot(){
+ if(window.SHOP&&SHOP.name){document.title="Админка: "+SHOP.name;$("hn").textContent="Админка: "+SHOP.name}
+ try{me=await API.user()}catch(e){me=null}
+ render()}
+function render(){
+ $("who").textContent=me?(me.email||fmtPhone(me.phone)):"";$("lo").hidden=!me;
+ if(!me||me.role!=="admin"){loginView();return}
+ $("app").innerHTML=`<nav>${[["stock","Склад"],["orders","Заказы"],["log","История"],["set","Настройки"]].map(([k,t])=>`<button data-tab="${k}" class="${k===tab?"on":""}">${t}</button>`).join("")}</nav><div id="tabc">Загрузка…</div>`;
+ load()}
+function loginView(){
+ const demo=API.mode==="demo";
+ $("app").innerHTML=`<div class="card" style="max-width:420px;margin:30px auto"><h2 style="margin-top:0">Вход для администратора</h2>
+ ${me&&me.role!=="admin"?`<p class="neg">Этот аккаунт не администратор. Выйдите и войдите под админским.</p>`:""}
+ ${demo?`<p class="mut">Демо-режим: любая почта, пароль <b>admin</b>. Данные хранятся в этом браузере.</p>`:""}
+ <div class="grid"><input id="em" type="email" placeholder="Почта" autocomplete="username"><input id="pw" type="password" placeholder="Пароль" autocomplete="current-password"><button class="btn" id="go">Войти</button></div><p class="mut" id="lm"></p></div>`}
+async function load(){
+ try{
+  if(tab==="stock")await stockView();else if(tab==="orders")await ordersView();else if(tab==="log")await logView();else await setView();
+ }catch(e){const c=$("tabc");if(c)c.innerHTML=`<p class="neg">${esc(e.message)}</p>`}}
+
+async function stockView(){
+ const items=await API.getItems(),L=API.label;
+ const opts=items.map(i=>`<option value="${i.key}">${esc(L(i.key))} (сейчас ${i.qty})</option>`).join("");
+ const roses={};items.filter(i=>i.kind==="rose").forEach(i=>(roses[i.color]=roses[i.color]||[]).push(i));
+ const paper=items.filter(i=>i.kind==="paper");
+ const qcell=i=>`<div class="qty ${i.qty<LOW?"low":""}">${i.qty}</div>`;
+ let h=`<h2>Приход или списание</h2><div class="card"><div class="grid q"><select id="qk">${opts}</select><input id="qq" type="number" min="1" inputmode="numeric" placeholder="Сколько"><input id="qn" placeholder="Заметка: поставщик, причина"><button class="btn" id="qin">Приход</button><button class="btn sec" id="qout">Списать</button></div></div>`;
+ h+=`<h2>Розы (красным выделено, если меньше ${LOW})</h2><div class="card"><div class="row head"><div>Длина</div><div style="text-align:right">Остаток</div><div>Цена, ${esc(CUR)}</div><div>Добавить</div><div></div></div>`;
+ for(const c of API.COLORS){
+  h+=`<div style="font-weight:700;margin:12px 0 2px">${esc(API.colorName[c][0].toUpperCase()+API.colorName[c].slice(1))}</div>`;
+  (roses[c]||[]).forEach(i=>{h+=`<div class="row"><div>${i.length} см</div>${qcell(i)}<div class="pr"><input type="number" min="0" inputmode="decimal" value="${i.price}" data-price="${i.key}" aria-label="Цена ${esc(L(i.key))}"></div><input type="number" min="1" inputmode="numeric" placeholder="+" data-add="${i.key}" aria-label="Добавить ${esc(L(i.key))}"><button class="btn" data-recv="${i.key}">Добавить</button></div>`})}
+ h+=`</div><h2>Бумага</h2><div class="card">`;
+ paper.forEach(i=>{h+=`<div class="row p"><div>${esc(L(i.key))}</div>${qcell(i)}<input type="number" min="1" inputmode="numeric" placeholder="+" data-add="${i.key}" aria-label="Добавить ${esc(L(i.key))}"><button class="btn" data-recv="${i.key}">Добавить</button></div>`});
+ h+=`<p class="mut">Цена бумаги задаётся на вкладке «Настройки».</p></div>`;
+ h+=`<h2>Загрузить поставку списком</h2><div class="card"><p class="mut" style="margin-top:0">По строке на позицию: цвет, длина, количество. Для бумаги: paper, вид, количество. Цвета: red, pink, white, yellow. Бумага: kraft, white, pink, black.</p><textarea id="imp" placeholder="red,60,200&#10;pink,50,100&#10;paper,kraft,30"></textarea><div style="margin-top:8px"><button class="btn" id="imps">Загрузить поставку</button></div><p class="mut" id="impm"></p></div>`;
+ $("tabc").innerHTML=h}
+
+async function ordersView(){
+ const all=await API.allOrders(),S=API.STATUS;
+ const list=all.filter(o=>ofilter==="all"||o.status===ofilter);
+ const chip=(k,t)=>`<button data-of="${k}" class="${k===ofilter?"on":""}">${t}${k==="all"?"":" "+all.filter(o=>o.status===k).length}</button>`;
+ let h=`<nav style="margin-top:14px">${chip("all","Все")}${Object.keys(S).map(k=>chip(k,S[k])).join("")}</nav>`;
+ if(!list.length)h+=`<p class="mut">Заказов нет.</p>`;
+ list.forEach(o=>{
+  const digits=String(o.phone||"").replace(/\D/g,"");
+  const lines=(o.items||[]).map(i=>`${esc(API.label(i.key))} × ${i.qty}`).join("<br>");
+  const canEdit=o.status!=="cancelled";
+  h+=`<div class="card"><div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><div><b>№${esc(API.shortId(o.id))}</b> <span class="mut">${dt(o.created_at)}</span></div><span class="badge ${o.status}">${S[o.status]||o.status}</span></div>
+  <p style="margin:8px 0"><b>${esc(o.customer_name)}</b> · <a class="link" href="https://wa.me/${digits}">${esc(fmtPhone(digits))}</a><br>
+  ${o.delivery==="delivery"?"Доставка: "+esc(o.address):"Самовывоз"}${o.comment?`<br><span class="mut">Комментарий: ${esc(o.comment)}</span>`:""}</p>
+  <p style="margin:8px 0">${lines}<br><span class="mut">Бумага: ${esc(API.label(o.paper))}${o.ribbon?", лента: "+esc(o.ribbon):""}</span></p>
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><b>${o.total} ${esc(CUR)}</b>
+  ${canEdit?`<div style="display:flex;gap:8px;align-items:center"><select data-st="${o.id}" aria-label="Статус заказа">${["new","confirmed","ready","done"].map(k=>`<option value="${k}" ${k===o.status?"selected":""}>${S[k]}</option>`).join("")}</select><button class="btn ${armed===o.id?"bad":"sec"}" data-cancel="${o.id}">${armed===o.id?"Точно отменить? Розы вернутся на склад":"Отменить"}</button></div>`:`<span class="mut">Розы возвращены на склад</span>`}</div></div>`});
+ $("tabc").innerHTML=h}
+
+async function logView(){
+ const log=await API.log(),L=API.label,R={receive:"приход",adjust:"списание",order:"заказ",cancel:"отмена заказа"};
+ $("tabc").innerHTML=`<h2>Последние 200 движений</h2><div class="card" style="overflow-x:auto"><table><tr><th>Когда</th><th>Позиция</th><th>Изменение</th><th>Причина</th><th>Заметка</th></tr>${log.map(r=>`<tr><td>${dt(r.created_at)}</td><td>${esc(L(r.item_key))}</td><td class="${r.delta>0?"pos":"neg"}">${r.delta>0?"+":""}${r.delta}</td><td>${R[r.reason]||r.reason}${r.order_id?" №"+esc(API.shortId(r.order_id)):""}</td><td>${esc(r.note||"")}</td></tr>`).join("")||`<tr><td colspan="5" class="mut">Пока пусто.</td></tr>`}</table></div>`}
+
+async function setView(){
+ const s=await API.getSettings();
+ $("tabc").innerHTML=`<h2>Цена бумаги и упаковки</h2><div class="card"><p class="mut" style="margin-top:0">Упаковка = основа + доплата за каждые 25 роз (округляется вверх). Например, при основе 1500 и доплате 500 букет из 30 роз получит упаковку за 2500.</p><div class="grid"><label class="mut">Основа, ${esc(CUR)}<input id="pb" type="number" min="0" value="${s.paper_base??0}"></label><label class="mut">Доплата за каждые 25 роз, ${esc(CUR)}<input id="ps" type="number" min="0" value="${s.paper_step??0}"></label><button class="btn" id="sv">Сохранить</button></div></div>
+ <h2>Как добавить ещё одного админа</h2><div class="card"><p class="mut" style="margin:0">В Supabase создайте пользователя (Authentication, Users) и выполните в SQL Editor: <code>update profiles set role='admin' where id=(select id from auth.users where email='почта');</code> Подробно в README.</p></div>`}
+
+async function act(fn,okMsg){try{await fn();if(okMsg)toast(okMsg)}catch(e){toast(e.message)}}
+document.addEventListener("click",async e=>{
+ const t=e.target.closest("button");if(!t)return;const D=t.dataset;
+ if(t.id==="go"){const m=$("lm");t.disabled=true;try{await API.adminLogin($("em").value.trim(),$("pw").value);me=await API.user();render()}catch(er){m.textContent=er.message;t.disabled=false}}
+ else if(t.id==="lo"){await API.logout();me=null;render()}
+ else if(D.tab){tab=D.tab;armed=null;render()}
+ else if(D.of){ofilter=D.of;load()}
+ else if(D.recv){const inp=document.querySelector(`input[data-add="${D.recv}"]`),q=parseInt(inp.value,10);if(!(q>0)){toast("Введите, сколько добавить.");return}
+  await act(()=>API.receive(D.recv,q,"приход"),"Добавлено: "+API.label(D.recv)+" +"+q);load()}
+ else if(t.id==="qin"||t.id==="qout"){const q=parseInt($("qq").value,10);if(!(q>0)){toast("Введите количество.");return}
+  await act(()=>API.receive($("qk").value,t.id==="qin"?q:-q,$("qn").value),t.id==="qin"?"Приход записан.":"Списание записано.");load()}
+ else if(t.id==="imps"){const m=$("impm");t.disabled=true;try{const r=await API.importLines($("imp").value);m.textContent=`Загружено строк: ${r.ok}.${r.errors.length?" Ошибки: "+r.errors.join(" "):""}`;if(!r.errors.length)$("imp").value="";toast("Поставка обработана.");await load();const mm=$("impm");if(mm)mm.textContent=`Загружено строк: ${r.ok}.${r.errors.length?" Ошибки: "+r.errors.join(" "):""}`}catch(er){m.textContent=er.message}t.disabled=false}
+ else if(D.cancel){if(armed!==D.cancel){armed=D.cancel;load();return}armed=null;await act(()=>API.cancelOrder(D.cancel),"Заказ отменён, розы вернулись на склад.");load()}
+ else if(t.id==="sv"){await act(()=>API.saveSettings({paper_base:$("pb").value,paper_step:$("ps").value}),"Сохранено.")}
+});
+document.addEventListener("change",async e=>{
+ const t=e.target;
+ if(t.dataset&&t.dataset.price){await act(()=>API.setPrice(t.dataset.price,t.value),"Цена сохранена.")}
+ else if(t.dataset&&t.dataset.st){await act(()=>API.setStatus(t.dataset.st,t.value),"Статус обновлён.");load()}
+});
+document.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.target.id==="pw"||e.target.id==="em")){const b=$("go");if(b)b.click()}});
+boot();
+</script>
+</body>
+</html>
